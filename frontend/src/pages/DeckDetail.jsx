@@ -1,9 +1,10 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import toast from 'react-hot-toast'
 import api from '../api/client'
 import Navbar from '../components/Navbar'
+import VocabPasteImporter from '../components/VocabPasteImporter'
 import { getCachedAudio, setCachedAudio } from '../utils/audioCache'
 
 // ── SVG loa ──────────────────────────────────────────────────────────
@@ -78,6 +79,8 @@ export default function DeckDetail() {
   const [form, setForm] = useState(EMPTY_FORM)
   const [formMode, setFormMode] = useState('single')
   const [rawText, setRawText] = useState('')
+  const [parsedCards, setParsedCards] = useState([])
+  const [deduplicate, setDeduplicate] = useState(true)
   const [loading, setLoading] = useState(false)
   const [search, setSearch] = useState('')
   const [phoneticStatus, setPhoneticStatus] = useState('idle') // idle | loading | found | notfound
@@ -209,7 +212,17 @@ export default function DeckDetail() {
     }, 600)
   }
 
-  const closeForm = () => { setShowForm(false); setEditCard(null); setForm(EMPTY_FORM); setPhoneticStatus('idle'); setFormMode('single'); setRawText('') }
+  const existingTerms = useMemo(() => (deck?.cards || []).map(c => c.term), [deck?.cards])
+
+  const closeForm = () => {
+    setShowForm(false)
+    setEditCard(null)
+    setForm(EMPTY_FORM)
+    setPhoneticStatus('idle')
+    setFormMode('single')
+    setRawText('')
+    setParsedCards([])
+  }
 
   const handleSubmit = async e => {
     e.preventDefault()
@@ -217,7 +230,8 @@ export default function DeckDetail() {
     try {
       if (formMode === 'paste') {
         if (!rawText.trim()) { setLoading(false); return toast.error('Nhập danh sách từ!') }
-        const { data } = await api.post(`/decks/${id}/import`, { rawText })
+        if (parsedCards.length === 0) { setLoading(false); return toast.error('Chưa tách được từ hợp lệ nào!') }
+        const { data } = await api.post(`/decks/${id}/import`, { rawText, cards: parsedCards, deduplicate })
         toast.success(`Đã thêm thành công ${data.count} từ! 🎉`)
       } else {
         if (!form.term || !form.definition) { setLoading(false); return toast.error('Nhập từ và nghĩa!') }
@@ -303,7 +317,10 @@ export default function DeckDetail() {
           onClick={closeForm}
         >
           <div
-            className="bg-gray-900 border border-white/10 rounded-2xl p-6 w-full max-w-lg shadow-2xl" onClick={e => e.stopPropagation()}
+            className={`bg-gray-900 border border-white/10 rounded-2xl p-6 w-full shadow-2xl max-h-[90vh] overflow-y-auto transition-all ${
+              formMode === 'paste' ? 'max-w-2xl' : 'max-w-lg'
+            }`}
+            onClick={e => e.stopPropagation()}
           >
               <div className="flex justify-between items-center mb-5">
                 <h3 className="text-lg font-semibold">{editCard ? 'Sửa từ' : 'Thêm từ mới'}</h3>
@@ -325,13 +342,15 @@ export default function DeckDetail() {
 
               <form onSubmit={handleSubmit} className="space-y-3">
                 {formMode === 'paste' ? (
-                  <div>
-                    <label className="block text-sm text-white/60 mb-1.5">Dán danh sách từ *</label>
-                    <textarea className="input-field !h-40 resize-none text-sm" required
-                      placeholder="apple - quả táo&#10;banana - quả chuối"
-                      value={rawText} onChange={e => setRawText(e.target.value)} />
-                    <p className="text-xs text-white/30 mt-1">Hệ thống sẽ tự nhận dạng format hoặc dùng AI để tự bóc tách.</p>
-                  </div>
+                  <VocabPasteImporter
+                    rawText={rawText}
+                    onRawTextChange={setRawText}
+                    cards={parsedCards}
+                    onCardsChange={setParsedCards}
+                    existingTerms={existingTerms}
+                    deduplicate={deduplicate}
+                    onDeduplicateChange={setDeduplicate}
+                  />
                 ) : (
                   <>
                     <div className="grid grid-cols-2 gap-3">
@@ -376,8 +395,16 @@ export default function DeckDetail() {
                 
                 <div className="flex gap-3 pt-3">
                   <button type="button" onClick={closeForm} className="btn-secondary flex-1">Hủy</button>
-                  <button type="submit" disabled={loading} className={`btn-primary flex-1 ${loading ? 'opacity-70' : ''}`}>
-                    {loading ? 'Đang xử lý...' : (formMode === 'paste' ? '📋 Nhập từ' : (editCard ? 'Cập nhật' : 'Thêm từ'))}
+                  <button
+                    type="submit"
+                    disabled={loading || (formMode === 'paste' && parsedCards.length === 0)}
+                    className={`btn-primary flex-1 ${loading || (formMode === 'paste' && parsedCards.length === 0) ? 'opacity-60 cursor-not-allowed' : ''}`}
+                  >
+                    {loading
+                      ? 'Đang xử lý...'
+                      : formMode === 'paste'
+                        ? `📋 Thêm ${parsedCards.length > 0 ? `${parsedCards.length} ` : ''}từ`
+                        : editCard ? 'Cập nhật' : 'Thêm từ'}
                   </button>
                 </div>
               </form>

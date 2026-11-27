@@ -6,6 +6,7 @@ import useStore from '../store/useStore'
 import api from '../api/client'
 import Navbar from '../components/Navbar'
 import DeckCard from '../components/DeckCard'
+import VocabPasteImporter from '../components/VocabPasteImporter'
 
 const COLORS = ['#6366f1','#8b5cf6','#ec4899','#f59e0b','#10b981','#3b82f6','#ef4444']
 
@@ -13,7 +14,15 @@ export default function Dashboard() {
   const { user, decks, stats, fetchDecks, fetchStats, createDeck, deleteDeck } = useStore()
   const [showForm, setShowForm] = useState(false)
   const [newDeck, setNewDeck] = useState({ title: '', description: '', topic: '', rawText: '', mode: 'manual', color: '#6366f1' })
+  const [parsedCards, setParsedCards] = useState([])
+  const [deduplicate, setDeduplicate] = useState(true)
   const navigate = useNavigate()
+
+  const closeForm = () => {
+    setShowForm(false)
+    setNewDeck({ title: '', description: '', topic: '', rawText: '', mode: 'manual', color: '#6366f1', loading: false })
+    setParsedCards([])
+  }
 
   useEffect(() => {
     fetchDecks()
@@ -25,6 +34,7 @@ export default function Dashboard() {
     if (newDeck.mode !== 'ai' && !newDeck.title.trim()) return toast.error('Nhập tên bộ từ!')
     if (newDeck.mode === 'ai' && !newDeck.topic?.trim()) return toast.error('Nhập chủ đề!')
     if (newDeck.mode === 'paste' && !newDeck.rawText?.trim()) return toast.error('Dán nội dung từ vựng!')
+    if (newDeck.mode === 'paste' && parsedCards.length === 0) return toast.error('Chưa tách được từ vựng hợp lệ nào!')
     
     setNewDeck(f => ({ ...f, loading: true }))
     try {
@@ -33,7 +43,13 @@ export default function Dashboard() {
         fetchDecks()
         toast.success(`Đã tạo bộ từ "${newDeck.topic}" bằng AI! 🎉`)
       } else if (newDeck.mode === 'paste') {
-        const { data } = await api.post('/decks/import', { title: newDeck.title, rawText: newDeck.rawText, color: newDeck.color })
+        const { data } = await api.post('/decks/import', {
+          title: newDeck.title,
+          rawText: newDeck.rawText,
+          cards: parsedCards,
+          deduplicate,
+          color: newDeck.color,
+        })
         fetchDecks()
         fetchStats()
         toast.success(`Đã nhập thành công ${data.count} từ! 🎉`)
@@ -41,8 +57,7 @@ export default function Dashboard() {
         await createDeck({ title: newDeck.title, description: newDeck.description, color: newDeck.color })
         toast.success('Tạo bộ từ thành công! 🎉')
       }
-      setShowForm(false)
-      setNewDeck({ title: '', description: '', topic: '', rawText: '', mode: 'manual', color: '#6366f1', loading: false })
+      closeForm()
     } catch (err) { 
       toast.error(err.response?.data?.error || 'Tạo thất bại, thử lại!') 
       setNewDeck(f => ({ ...f, loading: false }))
@@ -120,15 +135,17 @@ export default function Dashboard() {
         {showForm && (
           <div
             className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4"
-            onClick={() => setShowForm(false)}
+            onClick={closeForm}
           >
             <div
-              className="bg-gray-900 border border-white/10 rounded-2xl p-6 w-full max-w-md shadow-2xl"
+              className={`bg-gray-900 border border-white/10 rounded-2xl p-6 w-full shadow-2xl max-h-[90vh] overflow-y-auto transition-all ${
+                newDeck.mode === 'paste' ? 'max-w-2xl' : 'max-w-md'
+              }`}
               onClick={e => e.stopPropagation()}
             >
               <div className="flex justify-between items-center mb-5">
                   <h3 className="text-lg font-semibold">Tạo bộ từ mới</h3>
-                  <button onClick={() => setShowForm(false)} className="text-white/50 hover:text-white">✕</button>
+                  <button onClick={closeForm} className="text-white/50 hover:text-white">✕</button>
                 </div>
                 
                 {/* Tabs */}
@@ -169,13 +186,14 @@ export default function Dashboard() {
                         <input className="input-field" placeholder="VD: IELTS Vocabulary" required
                           value={newDeck.title} onChange={e => setNewDeck(f => ({ ...f, title: e.target.value }))} />
                       </div>
-                      <div>
-                        <label className="block text-sm text-white/60 mb-1.5">Dán danh sách từ (hỗ trợ mọi format) *</label>
-                        <textarea className="input-field !h-32 resize-none text-sm" required
-                          placeholder="apple - quả táo&#10;banana - quả chuối"
-                          value={newDeck.rawText} onChange={e => setNewDeck(f => ({ ...f, rawText: e.target.value }))} />
-                        <p className="text-xs text-white/30 mt-1">Hệ thống sẽ tự nhận dạng format hoặc dùng AI để parse.</p>
-                      </div>
+                      <VocabPasteImporter
+                        rawText={newDeck.rawText}
+                        onRawTextChange={val => setNewDeck(f => ({ ...f, rawText: val }))}
+                        cards={parsedCards}
+                        onCardsChange={setParsedCards}
+                        deduplicate={deduplicate}
+                        onDeduplicateChange={setDeduplicate}
+                      />
                     </>
                   ) : (
                     <>
@@ -204,9 +222,19 @@ export default function Dashboard() {
                     </div>
                   </div>
                   <div className="flex gap-3 mt-2">
-                    <button type="button" onClick={() => setShowForm(false)} className="btn-secondary flex-1">Hủy</button>
-                    <button type="submit" disabled={newDeck.loading} className={`btn-primary flex-1 ${newDeck.loading ? 'opacity-70' : ''}`}>
-                      {newDeck.loading ? 'Đang tạo...' : (newDeck.mode === 'ai' ? '✨ Tạo tự động' : (newDeck.mode === 'paste' ? '📋 Nhập từ' : 'Tạo bộ từ'))}
+                    <button type="button" onClick={closeForm} className="btn-secondary flex-1">Hủy</button>
+                    <button
+                      type="submit"
+                      disabled={newDeck.loading || (newDeck.mode === 'paste' && parsedCards.length === 0)}
+                      className={`btn-primary flex-1 ${newDeck.loading || (newDeck.mode === 'paste' && parsedCards.length === 0) ? 'opacity-60 cursor-not-allowed' : ''}`}
+                    >
+                      {newDeck.loading
+                        ? 'Đang tạo...'
+                        : newDeck.mode === 'ai'
+                          ? '✨ Tạo tự động'
+                          : newDeck.mode === 'paste'
+                            ? `📋 Nhập ${parsedCards.length > 0 ? `${parsedCards.length} ` : ''}từ`
+                            : 'Tạo bộ từ'}
                     </button>
                   </div>
                 </form>
