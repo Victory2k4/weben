@@ -1,5 +1,14 @@
 const jwt = require('jsonwebtoken');
-const JWT_SECRET = process.env.JWT_SECRET || 'flashcard_super_secret_key_2024';
+
+if (!process.env.JWT_SECRET && (process.env.NODE_ENV === 'production' || process.env.VERCEL)) {
+  throw new Error('JWT_SECRET environment variable is required in production');
+}
+
+if (!process.env.JWT_SECRET) {
+  console.warn('⚠️ JWT_SECRET is not set; using development fallback secret.');
+}
+
+const JWT_SECRET = process.env.JWT_SECRET || 'flashcard_dev_secret_only';
 
 function authMiddleware(req, res, next) {
   const authHeader = req.headers.authorization;

@@ -1,10 +1,42 @@
 const express = require('express');
 const { query, pool } = require('../db/setup');
-const { GoogleGenerativeAI } = require('@google/generative-ai');
 const { authMiddleware } = require('../middleware/auth');
+const { parseVocabText } = require('../utils/vocabParser');
 
 const router = express.Router();
 router.use(authMiddleware);
+
+function sanitizeCards(cards, { existingTerms = [], deduplicate = true } = {}) {
+  const existingSet = new Set(
+    existingTerms.map(t => String(t || '').trim().toLowerCase()).filter(Boolean)
+  );
+  const seenSet = new Set();
+  const cleaned = [];
+  let duplicateCount = 0;
+
+  for (const c of cards || []) {
+    const term = String(c?.term || '').trim();
+    const definition = String(c?.definition || '').trim();
+    if (!term || !definition) continue;
+
+    const key = term.toLowerCase();
+    if (deduplicate && (existingSet.has(key) || seenSet.has(key))) {
+      duplicateCount++;
+      continue;
+    }
+
+    seenSet.add(key);
+    cleaned.push({
+      term,
+      phonetic: String(c?.phonetic || '').trim(),
+      part_of_speech: String(c?.part_of_speech || '').trim(),
+      definition,
+      example_sentence: String(c?.example_sentence || '').trim(),
+    });
+  }
+
+  return { cards: cleaned, duplicateCount };
+}
 
 // GET /api/decks – list user's decks with card count
 router.get('/', async (req, res) => {
@@ -42,67 +74,50 @@ router.post('/', async (req, res) => {
   }
 });
 
-// POST /api/decks/import
+// POST /api/decks/import – Tạo bộ thẻ từ văn bản dán hoặc danh sách thẻ đã preview (không dùng AI)
 router.post('/import', async (req, res) => {
-  const { title, rawText, color = '#6366f1' } = req.body;
-  if (!title || !rawText || !rawText.trim()) return res.status(400).json({ error: 'Thiếu tên bộ thẻ hoặc nội dung' });
+  const { title, rawText, cards: incomingCards, deduplicate = true, color = '#6366f1' } = req.body;
+  const hasCards = Array.isArray(incomingCards) && incomingCards.length > 0;
+  const hasRawText = typeof rawText === 'string' && rawText.trim().length > 0;
+
+  if (!title || !title.trim() || (!hasCards && !hasRawText)) {
+    return res.status(400).json({ error: 'Thiếu tên bộ thẻ hoặc nội dung từ vựng' });
+  }
 
   try {
     let cards = [];
-    
-    // 1. Local parse
-    const lines = rawText.trim().split('\n').filter(l => l.trim());
-    if (lines.length >= 2 && lines[0].includes('\t')) {
-      for (const line of lines) {
-        const cols = line.split('\t').map(c => c.trim());
-        if (cols.length >= 2 && cols[0]) {
-          cards.push({ term: cols[0], phonetic: cols[1] || '', part_of_speech: cols[2] || '', definition: cols[3] || cols[1] || '', example_sentence: cols[4] || '' });
-        }
-      }
-    }
-    if (cards.length < 2) {
-      const sepRegex = /^(.+?)\s*[-–|]\s*(.+)$/;
-      const allMatch = lines.every(l => sepRegex.test(l.replace(/^\d+[\.\)]\s*/, '')));
-      if (allMatch) {
-        cards = [];
-        for (const line of lines) {
-          const m = line.replace(/^\d+[\.\)]\s*/, '').match(sepRegex);
-          if (m) cards.push({ term: m[1].trim(), phonetic: '', part_of_speech: '', definition: m[2].trim(), example_sentence: '' });
-        }
-      }
+    let unparsedLines = [];
+    let duplicateCount = 0;
+
+    if (hasCards) {
+      const result = sanitizeCards(incomingCards, { deduplicate });
+      cards = result.cards;
+      duplicateCount = result.duplicateCount;
+    } else {
+      const parsed = parseVocabText(rawText, { deduplicate });
+      cards = parsed.cards;
+      unparsedLines = parsed.unparsedLines;
+      duplicateCount = parsed.duplicateCount;
     }
 
-    // 2. AI parse fallback
-    if (cards.length < 2) {
-      const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-      const model = genAI.getGenerativeModel({ 
-        model: 'gemini-3.6-flash',
-        generationConfig: { responseMimeType: "application/json" }
+    if (cards.length === 0) {
+      return res.status(400).json({
+        error: 'Không tách được từ vựng nào. Hãy kiểm tra định dạng (VD: word (n.) nghĩa hoặc word - nghĩa).',
+        unparsedLines,
       });
-      const prompt = `Parse this vocab list into a JSON array of objects with exact keys: term, phonetic, part_of_speech, definition, example_sentence. If missing, use "". Keep original order. Do not invent details. Raw text: \n${rawText}`.trim();
-      try {
-        const result = await model.generateContent(prompt);
-        cards = JSON.parse(result.response.text());
-      } catch (e) {
-        console.error("AI Parse Error:", e);
-        if (e.status === 503) return res.status(503).json({ error: 'Server AI Google đang quá tải (503). Vui lòng thử lại sau!' });
-        return res.status(500).json({ error: 'Lỗi kết nối AI: ' + e.message });
-      }
     }
-    if (cards.length === 0) return res.status(400).json({ error: 'Không thể phân tích từ vựng từ nội dung bạn dán!' });
 
-    // 3. Database Insert
     const client = await pool.connect();
+    let deckId;
     try {
       await client.query('BEGIN');
       const deckRes = await client.query(
         'INSERT INTO decks (user_id, title, description, color) VALUES ($1, $2, $3, $4) RETURNING id',
-        [req.userId, title, `Bộ thẻ dán nhanh (${cards.length} từ)`, color]
+        [req.userId, title.trim(), `Bộ thẻ dán nhanh (${cards.length} từ)`, color]
       );
-      const deckId = deckRes.rows[0].id;
+      deckId = deckRes.rows[0].id;
 
       for (const c of cards) {
-        if (!c.term) continue;
         await client.query(
           'INSERT INTO cards (deck_id, term, phonetic, part_of_speech, definition, example_sentence) VALUES ($1, $2, $3, $4, $5, $6)',
           [deckId, c.term, c.phonetic || '', c.part_of_speech || '', c.definition || '', c.example_sentence || '']
@@ -116,60 +131,60 @@ router.post('/import', async (req, res) => {
       client.release();
     }
 
-    res.status(201).json({ success: true, count: cards.length });
+    res.status(201).json({
+      success: true,
+      deck_id: deckId,
+      count: cards.length,
+      duplicateCount,
+      unparsedCount: unparsedLines.length,
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
-// POST /api/decks/:id/import - Thêm nhiều từ vào bộ có sẵn
-router.post('/:id/import', authMiddleware, async (req, res) => {
-  const { rawText } = req.body;
+
+// POST /api/decks/:id/import – Thêm nhiều từ vào bộ có sẵn (không dùng AI)
+router.post('/:id/import', async (req, res) => {
+  const { rawText, cards: incomingCards, deduplicate = true } = req.body;
   const deckId = req.params.id;
-  if (!rawText || !rawText.trim()) return res.status(400).json({ error: 'Thiếu nội dung' });
+  const hasCards = Array.isArray(incomingCards) && incomingCards.length > 0;
+  const hasRawText = typeof rawText === 'string' && rawText.trim().length > 0;
+
+  if (!hasCards && !hasRawText) {
+    return res.status(400).json({ error: 'Thiếu nội dung từ vựng' });
+  }
 
   try {
-    // Check if deck exists and belongs to user
     const deckRes = await query('SELECT id FROM decks WHERE id = $1 AND user_id = $2', [deckId, req.userId]);
     if (deckRes.rowCount === 0) return res.status(404).json({ error: 'Không tìm thấy bộ từ' });
 
+    let existingTerms = [];
+    if (deduplicate) {
+      const existingRes = await query('SELECT term FROM cards WHERE deck_id = $1', [deckId]);
+      existingTerms = existingRes.rows.map(r => r.term);
+    }
+
     let cards = [];
-    const lines = rawText.trim().split('\n').filter(l => l.trim());
-    if (lines.length >= 2 && lines[0].includes('\t')) {
-      for (const line of lines) {
-        const cols = line.split('\t').map(c => c.trim());
-        if (cols.length >= 2 && cols[0]) {
-          cards.push({ term: cols[0], phonetic: cols[1] || '', part_of_speech: cols[2] || '', definition: cols[3] || cols[1] || '', example_sentence: cols[4] || '' });
-        }
-      }
+    let unparsedLines = [];
+    let duplicateCount = 0;
+
+    if (hasCards) {
+      const result = sanitizeCards(incomingCards, { existingTerms, deduplicate });
+      cards = result.cards;
+      duplicateCount = result.duplicateCount;
+    } else {
+      const parsed = parseVocabText(rawText, { existingTerms, deduplicate });
+      cards = parsed.cards;
+      unparsedLines = parsed.unparsedLines;
+      duplicateCount = parsed.duplicateCount;
     }
-    if (cards.length < 2) {
-      const sepRegex = /^(.+?)\s*[-–|]\s*(.+)$/;
-      const allMatch = lines.every(l => sepRegex.test(l.replace(/^\d+[\.\)]\s*/, '')));
-      if (allMatch) {
-        cards = [];
-        for (const line of lines) {
-          const m = line.replace(/^\d+[\.\)]\s*/, '').match(sepRegex);
-          if (m) cards.push({ term: m[1].trim(), phonetic: '', part_of_speech: '', definition: m[2].trim(), example_sentence: '' });
-        }
-      }
+
+    if (cards.length === 0) {
+      const errorMsg = duplicateCount > 0
+        ? `Tất cả ${duplicateCount} từ đều đã có sẵn trong bộ từ này.`
+        : 'Không tách được từ vựng nào. Hãy kiểm tra định dạng (VD: word (n.) nghĩa hoặc word - nghĩa).';
+      return res.status(400).json({ error: errorMsg, unparsedLines, duplicateCount });
     }
-    if (cards.length < 2) {
-      const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-      const model = genAI.getGenerativeModel({ 
-        model: 'gemini-3.6-flash',
-        generationConfig: { responseMimeType: "application/json" }
-      });
-      const prompt = `Parse this vocab list into a JSON array of objects with exact keys: term, phonetic, part_of_speech, definition, example_sentence. If missing, use "". Keep original order. Do not invent details. Raw text: \n${rawText}`.trim();
-      try {
-        const result = await model.generateContent(prompt);
-        cards = JSON.parse(result.response.text());
-      } catch (e) {
-        console.error("AI Parse Error:", e);
-        if (e.status === 503) return res.status(503).json({ error: 'Server AI Google đang quá tải (503). Vui lòng thử lại sau!' });
-        return res.status(500).json({ error: 'Lỗi kết nối AI: ' + e.message });
-      }
-    }
-    if (cards.length === 0) return res.status(400).json({ error: 'Không thể phân tích từ vựng từ nội dung bạn dán!' });
 
     const client = await pool.connect();
     try {
@@ -181,7 +196,12 @@ router.post('/:id/import', authMiddleware, async (req, res) => {
         );
       }
       await client.query('COMMIT');
-      res.status(201).json({ success: true, count: cards.length });
+      res.status(201).json({
+        success: true,
+        count: cards.length,
+        duplicateCount,
+        unparsedCount: unparsedLines.length,
+      });
     } catch (e) {
       await client.query('ROLLBACK');
       throw e;

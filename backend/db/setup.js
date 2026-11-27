@@ -78,13 +78,50 @@ async function setupDatabase() {
 
     CREATE TABLE IF NOT EXISTS study_sessions (
       id SERIAL PRIMARY KEY,
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      deck_id INTEGER NOT NULL REFERENCES decks(id),
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      deck_id INTEGER NOT NULL REFERENCES decks(id) ON DELETE CASCADE,
       cards_studied INTEGER DEFAULT 0,
       cards_mastered INTEGER DEFAULT 0,
       duration_seconds INTEGER DEFAULT 0,
       created_at TIMESTAMPTZ DEFAULT NOW()
     );
+
+    -- Migration: đảm bảo khóa ngoại của study_sessions có ON DELETE CASCADE
+    DO $$
+    DECLARE
+      fk_name TEXT;
+    BEGIN
+      SELECT c.conname INTO fk_name
+      FROM pg_constraint c
+      JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+      WHERE c.conrelid = 'study_sessions'::regclass
+        AND c.contype = 'f'
+        AND a.attname = 'user_id'
+        AND c.confdeltype <> 'c'
+      LIMIT 1;
+      IF fk_name IS NOT NULL THEN
+        EXECUTE format('ALTER TABLE study_sessions DROP CONSTRAINT %I', fk_name);
+        ALTER TABLE study_sessions
+          ADD CONSTRAINT study_sessions_user_id_fkey
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE;
+      END IF;
+
+      fk_name := NULL;
+      SELECT c.conname INTO fk_name
+      FROM pg_constraint c
+      JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+      WHERE c.conrelid = 'study_sessions'::regclass
+        AND c.contype = 'f'
+        AND a.attname = 'deck_id'
+        AND c.confdeltype <> 'c'
+      LIMIT 1;
+      IF fk_name IS NOT NULL THEN
+        EXECUTE format('ALTER TABLE study_sessions DROP CONSTRAINT %I', fk_name);
+        ALTER TABLE study_sessions
+          ADD CONSTRAINT study_sessions_deck_id_fkey
+          FOREIGN KEY (deck_id) REFERENCES decks(id) ON DELETE CASCADE;
+      END IF;
+    END $$;
 
     CREATE TABLE IF NOT EXISTS quiz_results (
       id SERIAL PRIMARY KEY,
